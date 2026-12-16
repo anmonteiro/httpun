@@ -51,7 +51,7 @@ module P = struct
   let is_token
     =
     (* The commented-out ' ' and '\t' are not necessary because of the range at
-       * the top of the match. *)
+     * the top of the match. *)
     function
     | '\000' .. '\031'
     | '\127' | ')' | '(' | '<' | '>' | '@' | ',' | ';' | ':' | '\\' | '"' | '/'
@@ -79,7 +79,14 @@ let digit =
   | _ -> assert false
 
 let eol = string "\r\n" <?> "eol"
-let hex str = try return (Int64.of_string ("0x" ^ str)) with _ -> fail "hex"
+
+let hex str =
+  (* Int64.of_string reads hexadecimal numbers up to 2^64 - 1, those from 2^63
+   * as negative numbers. *)
+  match Int64.of_string ("0x" ^ str) with
+  | n when Int64.compare n 0L >= 0 -> return n
+  | _ | (exception _) -> fail "hex"
+
 let skip_line = take_till P.is_cr *> eol
 
 let version =
@@ -176,22 +183,58 @@ let body ~encoding body =
     fixed n ~unexpected:"expected more from fixed body" >>= fun () ->
     finish body
   | `Chunked ->
-    (* XXX(seliopou): The [eol] in this parser should really parse a collection
-       * of "chunk extensions", as defined in RFC7230§4.1. These do not show up
-       * in the wild very frequently, and the httpun API has no way of exposing
-       * them to the suer, so for now the parser does not attempt to recognize *
-       them. This means that any chunked messages that contain chunk extensions
-       * will fail to parse. *)
+    (* From RFC9112§7.1:
+     *   chunked-body   = *chunk
+     *                    last-chunk
+     *                    trailer-section
+     *                    CRLF
+     *   chunk          = chunk-size [ chunk-ext ] CRLF
+     *                    chunk-data CRLF
+     *   last-chunk     = 1*("0") [ chunk-ext ] CRLF
+     *
+     * From RFC9112§7.1.1:
+     *   chunk-ext      = *( BWS ";" BWS chunk-ext-name
+     *                       [ BWS "=" BWS chunk-ext-val ] )
+     *
+     * The httpun API has no way of exposing chunk extensions or trailer fields
+     * to the user: the parser skips them. A chunk's extensions are limited to
+     * [max_chunk_ext] bytes, and the trailer section to [max_trailers] fields,
+     * so that a peer can't keep the body going without sending any of it. *)
+    let max_chunk_ext = 1024
+    and max_trailers = 100 in
+    let chunk_ext =
+      skip_while P.is_space *> peek_char >>= function
+      | Some ';' ->
+        (* Not [option]: it would take the failure below for an absent
+         * extension. *)
+        scan_state 0 (fun n c ->
+          match c with
+          | '\r' | '\n' -> None
+          | _ -> if n > max_chunk_ext then None else Some (n + 1))
+        >>= fun n ->
+        if n > max_chunk_ext then fail "chunk extension too long" else unit
+      | _ -> unit
+    in
+    let rec trailers n =
+      eol *> unit
+      <|>
+      if n >= max_trailers
+      then fail "too many trailer fields"
+      else
+        (* trailer-section = *( field-line CRLF ), from RFC9112§7.1.2 *)
+        token *> char ':' *> skip_line *> trailers (n + 1)
+    in
     fix (fun p ->
       let _hex =
         take_while1 P.is_hex
         >>= (fun size -> hex size)
         (* swallows chunk-ext, if present, and CRLF *)
+        <* chunk_ext
         <* eol *> commit
       in
       _hex >>= fun size ->
       if size = 0L
-      then eol >>= fun _eol -> finish body
+      then trailers 0 >>= fun () -> finish body
       else fixed size ~unexpected:"expected more from body chunk" *> eol *> p)
   | `Close_delimited ->
     fix (fun p ->
