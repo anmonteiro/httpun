@@ -129,11 +129,19 @@ let request =
 
 let response =
   let status =
+    (* From RFC9112§4:
+     *   status-code    = 3DIGIT
+     *
+     * Status.of_string raises on fewer digits, and below 100. *)
     take_while P.is_digit >>= fun str ->
     if String.length str = 0
     then fail "status-code empty"
     else if String.length str > 3
     then fail (Printf.sprintf "status-code too long: %S" str)
+    else if String.length str < 3
+    then fail (Printf.sprintf "status-code too short: %S" str)
+    else if str.[0] = '0'
+    then fail (Printf.sprintf "status-code below 100: %S" str)
     else return (Status.of_string str)
   in
   lift4

@@ -2003,6 +2003,34 @@ let test_client_connect () =
   Alcotest.(check bool) "Writer woken up" true !writer_woken_up;
   connection_is_shutdown t
 
+let test_short_status_code () =
+  (* A status code of one or two digits, or below 100: an error, where
+     Status.of_string raised out of [read]. *)
+  List.iter
+    (fun status_line ->
+       let request' = Request.create `GET "/" in
+       let t = create () in
+       let error = ref false in
+       let body =
+         request
+           t
+           request'
+           ~flush_headers_immediately:true
+           ~response_handler:(fun _ _ -> assert false)
+           ~error_handler:(fun _ -> error := true)
+       in
+       Body.Writer.close body;
+       write_request t request';
+       ignore (feed_string t (status_line ^ "\r\n\r\n") : int);
+       ignore (next_read_operation t : [ `Read | `Yield | `Close ]);
+       Alcotest.(check bool) status_line true !error)
+    [ "HTTP/1.1 2 OK"
+    ; "HTTP/1.1 20 OK"
+    ; "HTTP/1.1 2000 OK"
+    ; "HTTP/1.1 000 OK"
+    ; "HTTP/1.1 099 OK"
+    ]
+
 let tests =
   [ ( "commit parse after every header line"
     , `Quick
@@ -2115,4 +2143,5 @@ let tests =
     , `Quick
     , test_can_read_response_after_write_eof )
   ; "Client support for CONNECT", `Quick, test_client_connect
+  ; "a status code not of three digits", `Quick, test_short_status_code
   ]
