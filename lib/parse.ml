@@ -274,41 +274,48 @@ module Reader = struct
 
   let response request_queue =
     let parser t request_queue =
-      response <* commit >>= fun response ->
-      assert (not (Queue.is_empty request_queue));
+      (* The request that the response answers is known once its first byte
+       * comes. *)
+      peek_char >>= fun _ ->
       let exception Local of Respd.t in
-      let respd =
-        match
-          Queue.iter
-            (fun respd ->
-               if respd.Respd.state = Awaiting_response then raise (Local respd))
-            request_queue
-        with
-        | exception Local respd -> respd
-        | () -> assert false
-      in
-      let request = Respd.request respd in
-      let proxy = false in
-      match Response.body_length ~request_method:request.meth response with
-      | `Error `Bad_gateway ->
-        assert (not proxy);
-        assert false
-      | `Error `Internal_server_error ->
-        return (Error (`Invalid_response_body_length response))
-      | `Fixed 0L ->
-        respd.response_handler response (Body.Reader.create_empty ());
+      match
+        Queue.iter
+          (fun respd ->
+             if respd.Respd.state = Awaiting_response then raise (Local respd))
+          request_queue
+      with
+      | () ->
+        (* Bytes that no request awaits: the server sent more than the
+         * responses to the requests, or sent them before the request. They
+         * are not parsed, and the connection ends. This is not an error of
+         * the responses already read, which are complete, whatever the bytes
+         * are. *)
+        (Lazy.force t).closed <- true;
         ok
-      | (`Fixed _ | `Chunked | `Close_delimited) as encoding ->
-        (* We do not trust the length provided in the [`Fixed] case, as the
-           client could DOS easily. *)
-        let response_body =
-          Body.Reader.create
-            Bigstringaf.empty
-            ~when_ready_to_read:
-              (Optional_thunk.some (fun () -> wakeup (Lazy.force t)))
-        in
-        respd.response_handler response response_body;
-        body ~encoding response_body *> ok
+      | exception Local respd ->
+        response <* commit >>= fun response ->
+        let request = Respd.request respd in
+        let proxy = false in
+        (match Response.body_length ~request_method:request.meth response with
+        | `Error `Bad_gateway ->
+          assert (not proxy);
+          assert false
+        | `Error `Internal_server_error ->
+          return (Error (`Invalid_response_body_length response))
+        | `Fixed 0L ->
+          respd.response_handler response (Body.Reader.create_empty ());
+          ok
+        | (`Fixed _ | `Chunked | `Close_delimited) as encoding ->
+          (* We do not trust the length provided in the [`Fixed] case, as the
+             client could DOS easily. *)
+          let response_body =
+            Body.Reader.create
+              Bigstringaf.empty
+              ~when_ready_to_read:
+                (Optional_thunk.some (fun () -> wakeup (Lazy.force t)))
+          in
+          respd.response_handler response response_body;
+          body ~encoding response_body *> ok)
     in
     let rec t = lazy (create (parser t request_queue)) in
     Lazy.force t
@@ -353,7 +360,7 @@ module Reader = struct
        * If we were already in a `Partial` state, return the error. *)
     if initial && len = 0 then t.parse_state <- Done;
     match t.parse_state with
-    | Done when consumed < len ->
+    | Done when consumed < len && not t.closed ->
       let off = off + consumed
       and len = len - consumed in
       consumed + _read_with_more t bs ~off ~len more
