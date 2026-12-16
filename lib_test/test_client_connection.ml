@@ -2003,6 +2003,50 @@ let test_client_connect () =
   Alcotest.(check bool) "Writer woken up" true !writer_woken_up;
   connection_is_shutdown t
 
+let test_unsolicited_response () =
+  (* A response that no request awaits, or bytes that are not a response, after
+     the answer to the only request, in the same read: the reader closes, and
+     the answer is complete, where the parser raised [Assert_failure], or
+     reported a parse error to the request. *)
+  List.iter
+    (fun after ->
+       let request' = Request.create `GET "/" in
+       let t = create () in
+       let error = ref false in
+       let body_read = Buffer.create 2 in
+       let eof = ref false in
+       let response_handler _ body =
+         let rec read () =
+           Body.Reader.schedule_read
+             body
+             ~on_eof:(fun () -> eof := true)
+             ~on_read:(fun bs ~off ~len ->
+               Buffer.add_string body_read (Bigstringaf.substring bs ~off ~len);
+               read ())
+         in
+         read ()
+       in
+       let body =
+         request
+           t
+           request'
+           ~flush_headers_immediately:true
+           ~response_handler
+           ~error_handler:(fun _ -> error := true)
+       in
+       Body.Writer.close body;
+       write_request t request';
+       ignore
+         (feed_string
+            t
+            ("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok" ^ after)
+          : int);
+       reader_closed t;
+       Alcotest.(check string) "body" "ok" (Buffer.contents body_read);
+       Alcotest.(check bool) "eof" true !eof;
+       Alcotest.(check bool) "no error" false !error)
+    [ "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"; "HT\xff\xff\r\n\r\n" ]
+
 let tests =
   [ ( "commit parse after every header line"
     , `Quick
@@ -2115,4 +2159,5 @@ let tests =
     , `Quick
     , test_can_read_response_after_write_eof )
   ; "Client support for CONNECT", `Quick, test_client_connect
+  ; "a response without a request", `Quick, test_unsolicited_response
   ]
