@@ -1496,6 +1496,74 @@ let test_multiple_responses_in_single_read () =
   reader_ready t;
   Alcotest.(check int) "fired handler of both requests" 2 !res_handled
 
+(* The body of a chunked response whose body is [wire], or the error. *)
+let chunked_response_body wire =
+  let request' = Request.create `GET "/" in
+  let response = Response.create `OK ~headers:Headers.encoding_chunked in
+  let t = create () in
+  let data = Buffer.create 16
+  and result = ref "no end"
+  and failed = ref false in
+  let response_handler _response body =
+    let rec read () =
+      Body.Reader.schedule_read
+        body
+        ~on_eof:(fun () -> result := "eof")
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string data (Bigstringaf.substring bs ~off ~len);
+          read ())
+    in
+    read ()
+  in
+  let body =
+    request
+      t
+      request'
+      ~flush_headers_immediately:true
+      ~response_handler
+      ~error_handler:(fun _ -> failed := true)
+  in
+  Body.Writer.close body;
+  write_request t request';
+  read_response t response;
+  ignore (feed_string t wire : int);
+  (* As a runtime does after each read: it reports a parse error. *)
+  ignore (next_read_operation t : [ `Read | `Yield | `Close ]);
+  Printf.sprintf
+    "%S %s"
+    (Buffer.contents data)
+    (if !failed then "error" else !result)
+
+let test_chunked_body_syntax () =
+  let cases =
+    [ "plain", "5\r\nhello\r\n0\r\n\r\n", {|"hello" eof|}
+    ; ( "chunk extensions"
+      , "5;a=b\r\nhello\r\n5 ; c ; d=\"e f\"\r\nworld\r\n0;g\r\n\r\n"
+      , {|"helloworld" eof|} )
+    ; ( "a trailer section"
+      , "5\r\nhello\r\n0\r\nx-a: 1\r\nx-b: 2\r\n\r\n"
+      , {|"hello" eof|} )
+    ; ( "a chunk extension too long"
+      , "5;" ^ String.make 2000 'a' ^ "\r\nhello\r\n0\r\n\r\n"
+      , {|"" error|} )
+    ; ( "too many trailer fields"
+      , "5\r\nhello\r\n0\r\n"
+        ^ String.concat "" (List.init 200 (fun _ -> "x: 1\r\n"))
+        ^ "\r\n"
+      , {|"hello" error|} )
+    ; ( "a last chunk, then not a field line"
+      , "5\r\nhello\r\n0\r\n0\r\n0\r\n"
+      , {|"hello" error|} )
+    ; "a chunk size from 2^63", "8000000000000000\r\nhello\r\n", {|"" error|}
+    ; "a chunk size of 2^64 - 1", "ffffffffffffffff\r\nhello\r\n", {|"" error|}
+    ; "garbage after the size", "5x\r\nhello\r\n0\r\n\r\n", {|"" error|}
+    ]
+  in
+  Alcotest.(check (list (pair string string)))
+    "the body, or an error"
+    (List.map (fun (what, _, expected) -> what, expected) cases)
+    (List.map (fun (what, wire, _) -> what, chunked_response_body wire) cases)
+
 let test_chunked_error () =
   let error_handler_called = ref false in
   let request' =
@@ -2084,6 +2152,7 @@ let tests =
     , `Quick
     , test_multiple_responses_in_single_read )
   ; "test chunked error", `Quick, test_chunked_error
+  ; "chunked body syntax", `Quick, test_chunked_body_syntax
   ; "304 Not Modified with Content-Length", `Quick, test_304_not_modified
   ; ( "body for a request with no payload starts out closed"
     , `Quick
